@@ -7,6 +7,7 @@ import base64
 import importlib.util
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -31,10 +32,17 @@ IOS_TOKEN = "ab" * 32
 class _Relay(BaseHTTPRequestHandler):
     status = 200
     received: list = []
+    # The answers to the next requests, before [status].
+    statuses: list = []
+    # Set: each request waits for it before answering.
+    gate: threading.Event | None = None
 
     def do_POST(self):
         self.received.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
-        self.send_response(self.status)
+        status = self.statuses.pop(0) if self.statuses else self.status
+        if self.gate is not None:
+            self.gate.wait(10)
+        self.send_response(status)
         self.end_headers()
         self.wfile.write(b"{}")
 
@@ -43,16 +51,38 @@ class _Relay(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def relay(monkeypatch):
-    _Relay.status, _Relay.received = 200, []
+def threaded_relay(monkeypatch):
+    """The relay, with sending on its own threads as in Hermes."""
+    _Relay.status, _Relay.statuses, _Relay.received, _Relay.gate = 200, [], [], None
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Relay)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setattr(push, "RELAY_URL", f"http://127.0.0.1:{server.server_port}/v1/push")
+    yield _Relay
+    if _Relay.gate is not None:
+        _Relay.gate.set()
+    server.shutdown()
+
+
+@pytest.fixture
+def relay(threaded_relay, monkeypatch):
     # Sending normally runs on its own thread; here it runs before on_reply returns.
     monkeypatch.setattr(push.threading, "Thread",
                         lambda target, args, **_: type("T", (), {"start": lambda self: target(*args)})())
-    yield _Relay
-    server.shutdown()
+    return threaded_relay
+
+
+def _join_pushes():
+    for thread in threading.enumerate():
+        if thread.name == "pomelu-push":
+            thread.join(5)
+            assert not thread.is_alive(), "a push is stuck"
+
+
+def _until(condition):
+    deadline = time.monotonic() + 5
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
 
 
 @pytest.fixture
@@ -174,6 +204,46 @@ def test_a_settled_prompt_clears_the_phones_it_rang_in_the_same_collapse(home, r
     push.on_prompt_settled(prompt_id="clr-2")
     push.on_prompt_settled(prompt_id="never-rung")
     assert len(relay.received) == 2
+
+
+@pytest.mark.parametrize("settled_while", ["sending", "waiting to retry"])
+def test_a_question_never_follows_its_settle(home, threaded_relay, monkeypatch, settled_while):
+    # The relay fails (a retry is due), and the question is answered while
+    # its first send is out, or while it waits to retry.
+    monkeypatch.setattr(push, "RETRY_AFTER_S", 30)
+    threaded_relay.statuses = [502]
+    if settled_while == "sending":
+        threaded_relay.gate = threading.Event()
+    _phone()
+    push.on_prompt(session_id="other", kind="clarify", prompt_id="clr-9", params={"question": "A?"})
+    _until(lambda: len(threaded_relay.received) == 1)
+    push.on_prompt_settled(prompt_id="clr-9")
+    if threaded_relay.gate is not None:
+        threaded_relay.gate.set()
+    _join_pushes()
+    asked, settled = threaded_relay.received
+    assert "prompt" in _opened(asked)
+    assert _opened(settled) == {"v": 1, "bot": "default", "settled": "clr-9"}
+
+
+def test_a_prompt_settled_before_it_rang_sends_nothing(home, threaded_relay, monkeypatch):
+    pending = []
+    real = threading.Thread
+
+    def thread(target, args=(), name=None, **kw):
+        if name != "pomelu-push":  # the relay's own
+            return real(target=target, args=args, name=name, **kw)
+        return type("T", (), {"start": lambda self: pending.append((target, args))})()
+
+    monkeypatch.setattr(push.threading, "Thread", thread)
+    _phone()
+    push.on_prompt(session_id="other", kind="clarify", prompt_id="clr-8", params={"question": "A?"})
+    push.on_prompt_settled(prompt_id="clr-8")
+    # The settle's thread runs first, then the question's.
+    assert len(pending) == 2
+    for target, args in reversed(pending):
+        target(*args)
+    assert threaded_relay.received == []
 
 
 def test_prompts_stay_quiet_for_an_open_app_and_for_vault_prompts(home, relay):

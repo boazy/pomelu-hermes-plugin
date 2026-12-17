@@ -16,7 +16,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Body, HTTPException
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 router = APIRouter()
 
 

@@ -1,5 +1,5 @@
 name: pomelu
-version: 1.2.0
+version: 1.2.1
 description: "Messages Hermes sends on its own (reminders, scheduled jobs, reports) go to the Pomelu app's Bot Chat, and a Bot Chat reply, or a question or approval the agent waits on in any session, rings the phone by push, also while the app is closed."
 author: "AmirHossein Teymoori (Royan AB)"
 license: Apache-2.0

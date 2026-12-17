@@ -14,7 +14,10 @@ A prompt (``on_session_prompt``: an approval, a clarify question, a sudo or
 secret prompt) rings with the session it waits in (``session``, left out for
 the Bot Chat) and its id (``prompt``), so a tap opens that session. Once it
 is answered anywhere or ends (``on_session_prompt_settled``), the phones it
-rang get ``{"settled": <prompt id>}`` and remove the row.
+rang get ``{"settled": <prompt id>}`` and remove the row. A prompt's pushes go
+out one after the other, and a settle stops the question's sends and retries
+that have not gone out yet, so a late question never follows its settle and
+brings the row back.
 """
 
 from __future__ import annotations
@@ -67,8 +70,25 @@ PROMPT_LABELS = {
     "sudo": "Password needed",
     "secret": "Secret needed",
 }
-# Prompts that rang a phone, by prompt id: the phones a settle goes to.
-_rung: dict[str, dict[str, Any]] = {}
+
+
+class _Ring:
+    """A prompt's pushes: the phones it may ring and the order they go in."""
+
+    def __init__(self, devices: dict[str, dict[str, Any]], profile: str, scope: str) -> None:
+        self.devices = devices
+        self.profile = profile
+        self.scope = scope
+        # Set by the settle: the question's sends not yet out are dropped.
+        self.settled = threading.Event()
+        # Held while one of the prompt's pushes is going out.
+        self.sending = threading.Lock()
+        # The phones a question went to (even if its delivery is unknown).
+        self.rang: set[str] = set()
+
+
+# Prompts that may have rung a phone, by prompt id: the phones a settle goes to.
+_rung: dict[str, _Ring] = {}
 _rung_lock = threading.Lock()
 RUNG_MAX = 200
 
@@ -312,41 +332,63 @@ def on_prompt(session_id: str = "", kind: str = "", prompt_id: str = "", params:
     # The Bot Chat is the bot's own chat in the app: the bot alone opens it.
     if not (row and BOT_CHAT_TITLE.match(str(row.get("title") or ""))):
         message["session"] = str(session_id)
-    scope = f"{profile}/prompt/{prompt_id}"
+    ring = _Ring(devices, profile, f"{profile}/prompt/{prompt_id}")
     with _rung_lock:
         while len(_rung) >= RUNG_MAX:
             _rung.pop(next(iter(_rung)))
-        _rung[str(prompt_id)] = {"devices": devices, "profile": profile, "scope": scope}
-    threading.Thread(target=send_all, args=(devices, message, scope), daemon=True,
-                     name="pomelu-push").start()
+        _rung[str(prompt_id)] = ring
+    threading.Thread(target=_ask, args=(ring, message), daemon=True, name="pomelu-push").start()
+
+
+def _ask(ring: _Ring, message: dict[str, Any]) -> None:
+    with ring.sending:
+        ring.rang = send_all(ring.devices, message, ring.scope, stop=ring.settled)
 
 
 def on_prompt_settled(prompt_id: str = "", **_: Any) -> None:
     """``on_session_prompt_settled``: answered here or elsewhere, or over.
     The phones it rang drop its row."""
     with _rung_lock:
-        rung = _rung.pop(str(prompt_id or ""), None)
-    if rung is None:
+        ring = _rung.pop(str(prompt_id or ""), None)
+    if ring is None:
         return
-    message = {"v": 1, "bot": rung["profile"], "settled": str(prompt_id)}
-    threading.Thread(target=send_all, args=(rung["devices"], message, rung["scope"]), daemon=True,
-                     name="pomelu-push").start()
+    ring.settled.set()
+    message = {"v": 1, "bot": ring.profile, "settled": str(prompt_id)}
+    threading.Thread(target=_clear, args=(ring, message), daemon=True, name="pomelu-push").start()
 
 
-def send_all(devices: dict[str, dict[str, Any]], message: dict[str, Any], scope: str) -> None:
-    """Sends [message] to each phone, collapsed per phone and [scope]."""
+def _clear(ring: _Ring, message: dict[str, Any]) -> None:
+    # After the question's last send: the phones it went to are known, and
+    # nothing of it can arrive after the settle.
+    with ring.sending:
+        devices = {i: d for i, d in ring.devices.items() if i in ring.rang}
+        if devices:
+            send_all(devices, message, ring.scope)
+
+
+def send_all(devices: dict[str, dict[str, Any]], message: dict[str, Any], scope: str,
+             stop: threading.Event | None = None) -> set[str]:
+    """Sends [message] to each phone, collapsed per phone and [scope]; the
+    phones it went out to. Once [stop] is set, sends and retries not yet
+    out are dropped."""
+    stop = stop or threading.Event()
+    sent: set[str] = set()
     for device_id, device in devices.items():
+        if stop.is_set():
+            break
         try:
             status = send(device, message, scope)
-            if status == 0 or status >= 500:
-                time.sleep(RETRY_AFTER_S)
+            sent.add(device_id)
+            if (status == 0 or status >= 500) and not stop.wait(RETRY_AFTER_S):
                 status = send(device, message, scope)
         except KeyError:
             logger.warning("pomelu: phone %s has a broken entry", device_id)
             continue
         if status == 410:
             logger.info("pomelu: phone %s is gone (app removed or token renewed); forgetting it", device_id)
+            sent.discard(device_id)
             remove_device(device_id)
+    return sent
 
 
 def send(device: dict[str, Any], message: dict[str, Any], scope: str) -> int:
