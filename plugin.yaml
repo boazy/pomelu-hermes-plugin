@@ -1,6 +1,6 @@
 name: pomelu
-version: 1.1.3
-description: "Messages Hermes sends on its own (reminders, scheduled jobs, reports) go to the Pomelu app's Bot Chat, and a Bot Chat reply rings the phone by push, also while the app is closed."
+version: 1.2.0
+description: "Messages Hermes sends on its own (reminders, scheduled jobs, reports) go to the Pomelu app's Bot Chat, and a Bot Chat reply, or a question or approval the agent waits on in any session, rings the phone by push, also while the app is closed."
 author: "AmirHossein Teymoori (Royan AB)"
 license: Apache-2.0
 homepage: https://github.com/ateymoori/pomelu-hermes-plugin
@@ -8,3 +8,5 @@ requires_hermes: ">=0.22"
 provides_hooks:
   - pre_tool_call
   - post_llm_call
+  - on_session_prompt
+  - on_session_prompt_settled

@@ -143,6 +143,47 @@ def test_a_malformed_phone_is_refused(home, body):
         push.register_device("phone-0001", body)
 
 
+def test_a_question_in_any_session_rings_with_its_session_and_prompt(home, relay):
+    _phone()
+    push.on_prompt(session_id="other", kind="clarify", prompt_id="clr-1",
+                   params={"question": "Continue?", "choices": ["yes", "no"]})
+    [sent] = relay.received
+    assert "Continue" not in sent["data"]
+    assert _opened(sent) == {"v": 1, "bot": "default", "title": "Atlas", "body": "Question: Continue?",
+                             "prompt": "clr-1", "session": "other"}
+
+
+def test_a_prompt_in_the_bot_chat_names_no_session(home, relay):
+    _phone()
+    push.on_prompt(session_id="chat", kind="approval", prompt_id="apr-1",
+                   params={"description": "MCP tool call", "command": "exec printf"})
+    opened = _opened(relay.received[0])
+    assert "session" not in opened
+    assert opened["body"] == "Approval needed: MCP tool call / exec printf"
+
+
+def test_a_settled_prompt_clears_the_phones_it_rang_in_the_same_collapse(home, relay):
+    _phone()
+    push.on_prompt(session_id="other", kind="clarify", prompt_id="clr-2", params={"questions": [{"question": "A?"}]})
+    push.on_prompt_settled(session_id="other", kind="clarify", prompt_id="clr-2", reason="resolved")
+    asked, settled = relay.received
+    assert _opened(settled) == {"v": 1, "bot": "default", "settled": "clr-2"}
+    assert asked["collapse"] == settled["collapse"]
+    assert asked["collapse"] != push.collapse_id(KEY, "default")
+    # Once only, and never for a prompt that rang nobody.
+    push.on_prompt_settled(prompt_id="clr-2")
+    push.on_prompt_settled(prompt_id="never-rung")
+    assert len(relay.received) == 2
+
+
+def test_prompts_stay_quiet_for_an_open_app_and_for_vault_prompts(home, relay):
+    _phone(visible=True)
+    push.on_prompt(session_id="other", kind="clarify", prompt_id="clr-3", params={"question": "?"})
+    _phone(visible=False)
+    push.on_prompt(session_id="other", kind="vault.code", prompt_id="srq-1", params={})
+    assert relay.received == []
+
+
 def test_the_preview_drops_file_lines_and_cuts_long_text():
     assert push.preview("MEDIA:/tmp/x.png") == "\U0001f4ce"
     long = push.preview("word " * 100)

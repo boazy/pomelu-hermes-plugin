@@ -98,6 +98,14 @@ def _on_reply(**kwargs: Any) -> None:
     load_push().on_reply(**kwargs)
 
 
+def _on_prompt(**kwargs: Any) -> None:
+    load_push().on_prompt(**kwargs)
+
+
+def _on_prompt_settled(**kwargs: Any) -> None:
+    load_push().on_prompt_settled(**kwargs)
+
+
 def _cli_setup(parser) -> None:
     sub = parser.add_subparsers(dest="pomelu_command")
     sub.add_parser("setup", help="Turn the plugin on for every bot (profile)")
@@ -129,5 +137,8 @@ def _cli(args) -> None:
 def register(ctx) -> None:
     ctx.register_hook("pre_tool_call", _pre_tool_call)
     ctx.register_hook("post_llm_call", _on_reply)
+    # Hermes 0.23.6+: a prompt a person answers opened / closed in any session.
+    ctx.register_hook("on_session_prompt", _on_prompt)
+    ctx.register_hook("on_session_prompt_settled", _on_prompt_settled)
     ctx.register_system_prompt_section("pomelu.delivery", _prompt)
     ctx.register_cli_command("pomelu", "Pomelu app: push messages to phones", _cli_setup, _cli)

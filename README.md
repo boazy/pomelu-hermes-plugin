@@ -35,6 +35,12 @@ finds the plugin on its next connection and registers the phone.
 - **The phone rings.** When a bot answers in its Bot Chat, each registered
   phone without Pomelu open gets a push notification with the bot's name and
   the start of the answer. A tap opens that bot's chat.
+- **Questions and approvals ring too.** When the agent waits on you in any
+  session of a bot (a `clarify` question, a command or MCP approval, a sudo
+  or secret prompt), whichever app started that session, each phone without
+  Pomelu open gets a push with what is asked. A tap opens that session, with
+  the question ready to answer. Once it is answered anywhere, or times out,
+  the notification goes. Needs Hermes 0.23.6 or later (`on_session_prompt`).
 - **New bots too.** Each time Pomelu registers, bots made since then get the
   plugin turned on (a bot where you turned it off stays off).
 

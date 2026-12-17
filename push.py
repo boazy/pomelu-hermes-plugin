@@ -1,4 +1,5 @@
-"""Push: a bot's reply in its Bot Chat reaches the phone while Pomelu is away.
+"""Push: a bot's reply in its Bot Chat, and every question or approval the
+agent waits on in any session of the bot, reach the phone while Pomelu is away.
 
 The app registers each phone here (``dashboard/plugin_api.py``): its push
 token and a key of its own. When a bot answers in a Bot Chat and no phone has
@@ -8,6 +9,12 @@ open it; the relay holds the app's push keys and stores nothing.
 
 Phones are kept for the whole Hermes install (the root home), not per
 profile: one phone gets every bot's messages.
+
+A prompt (``on_session_prompt``: an approval, a clarify question, a sudo or
+secret prompt) rings with the session it waits in (``session``, left out for
+the Bot Chat) and its id (``prompt``), so a tap opens that session. Once it
+is answered anywhere or ends (``on_session_prompt_settled``), the phones it
+rang get ``{"settled": <prompt id>}`` and remove the row.
 """
 
 from __future__ import annotations
@@ -50,6 +57,20 @@ _TOKENS = {
     "android": re.compile(r"^[\w:-]{32,400}$"),
 }
 _lock = threading.Lock()
+
+# The prompts a person answers in the app (``on_session_prompt`` kinds); the
+# vault prompts are answered on the computer.
+PROMPT_KINDS = frozenset({"approval", "clarify", "sudo", "secret"})
+PROMPT_LABELS = {
+    "approval": "Approval needed",
+    "clarify": "Question",
+    "sudo": "Password needed",
+    "secret": "Secret needed",
+}
+# Prompts that rang a phone, by prompt id: the phones a settle goes to.
+_rung: dict[str, dict[str, Any]] = {}
+_rung_lock = threading.Lock()
+RUNG_MAX = 200
 
 
 # --------------------------------------------------------------- devices
@@ -172,10 +193,32 @@ def seal(key_b64: str, message: dict[str, Any]) -> str:
     return base64.b64encode(nonce + sealed).decode()
 
 
-def collapse_id(key_b64: str, profile: str) -> str:
-    """Opaque per phone and bot: Apple replaces the bot's last row, and the
-    relay learns nothing about the bot."""
-    return hashlib.sha256(f"{key_b64}/{profile}".encode()).hexdigest()[:32]
+def collapse_id(key_b64: str, scope: str) -> str:
+    """Opaque per phone and scope (a bot, or one prompt of a bot): Apple
+    replaces the scope's last row, FCM keeps one undelivered push per scope,
+    and the relay learns nothing about the bot."""
+    return hashlib.sha256(f"{key_b64}/{scope}".encode()).hexdigest()[:32]
+
+
+def prompt_text(kind: str, params: Any) -> str:
+    """What the notification says about a prompt: what is asked, never an answer.
+    Hermes hands the plugin ``params`` already redacted."""
+    p = params if isinstance(params, dict) else {}
+    if kind == "approval":
+        parts = [p.get("description"), p.get("command")]
+    elif kind == "clarify":
+        questions = p.get("questions")
+        if isinstance(questions, list):  # a request frame: the whole batch
+            parts = [q.get("question") for q in questions if isinstance(q, dict)]
+        else:  # a ``clarify.request`` event: one question
+            parts = [p.get("question")]
+    elif kind == "sudo":
+        parts = [p.get("command")]
+    else:
+        parts = [p.get("prompt") or p.get("env_var")]
+    words = " / ".join(" ".join(str(x).split()) for x in parts if str(x or "").strip())
+    label = PROMPT_LABELS.get(kind, "Question")
+    return preview(f"{label}: {words}" if words else label)
 
 
 def bot_title(home: Path, profile: str) -> str:
@@ -244,13 +287,60 @@ def on_reply(session_id: str = "", assistant_response: Any = None, **_: Any) -> 
                      name="pomelu-push").start()
 
 
-def send_all(devices: dict[str, dict[str, Any]], message: dict[str, Any], profile: str) -> None:
+def on_prompt(session_id: str = "", kind: str = "", prompt_id: str = "", params: Any = None,
+              **_: Any) -> None:
+    """``on_session_prompt``: the agent waits on the user in ``session_id``,
+    whichever client started it. Each phone without the app open gets the
+    question, with the session and prompt a tap opens. Runs in the owning
+    bot's scope; sending runs off the hook's thread."""
+    if kind not in PROMPT_KINDS or not session_id or not prompt_id:
+        return
+    devices = {i: d for i, d in load_devices().items() if is_away(d, time.time())}
+    if not devices:
+        return
+    try:
+        from hermes_constants import get_hermes_home, profile_name_for_home
+
+        home = get_hermes_home()
+        profile = profile_name_for_home(home) or "default"
+        row = session_row(home, str(session_id))
+    except Exception:
+        logger.warning("pomelu: cannot read session %s", session_id, exc_info=True)
+        return
+    message = {"v": 1, "bot": profile, "title": bot_title(home, profile),
+               "body": prompt_text(kind, params), "prompt": str(prompt_id)}
+    # The Bot Chat is the bot's own chat in the app: the bot alone opens it.
+    if not (row and BOT_CHAT_TITLE.match(str(row.get("title") or ""))):
+        message["session"] = str(session_id)
+    scope = f"{profile}/prompt/{prompt_id}"
+    with _rung_lock:
+        while len(_rung) >= RUNG_MAX:
+            _rung.pop(next(iter(_rung)))
+        _rung[str(prompt_id)] = {"devices": devices, "profile": profile, "scope": scope}
+    threading.Thread(target=send_all, args=(devices, message, scope), daemon=True,
+                     name="pomelu-push").start()
+
+
+def on_prompt_settled(prompt_id: str = "", **_: Any) -> None:
+    """``on_session_prompt_settled``: answered here or elsewhere, or over.
+    The phones it rang drop its row."""
+    with _rung_lock:
+        rung = _rung.pop(str(prompt_id or ""), None)
+    if rung is None:
+        return
+    message = {"v": 1, "bot": rung["profile"], "settled": str(prompt_id)}
+    threading.Thread(target=send_all, args=(rung["devices"], message, rung["scope"]), daemon=True,
+                     name="pomelu-push").start()
+
+
+def send_all(devices: dict[str, dict[str, Any]], message: dict[str, Any], scope: str) -> None:
+    """Sends [message] to each phone, collapsed per phone and [scope]."""
     for device_id, device in devices.items():
         try:
-            status = send(device, message, profile)
+            status = send(device, message, scope)
             if status == 0 or status >= 500:
                 time.sleep(RETRY_AFTER_S)
-                status = send(device, message, profile)
+                status = send(device, message, scope)
         except KeyError:
             logger.warning("pomelu: phone %s has a broken entry", device_id)
             continue
@@ -259,14 +349,14 @@ def send_all(devices: dict[str, dict[str, Any]], message: dict[str, Any], profil
             remove_device(device_id)
 
 
-def send(device: dict[str, Any], message: dict[str, Any], profile: str) -> int:
+def send(device: dict[str, Any], message: dict[str, Any], scope: str) -> int:
     """One push through the relay; its HTTP status (0: not reached)."""
     body = {
         "platform": device["platform"],
         "token": device["token"],
         "sandbox": bool(device.get("sandbox")),
         "data": seal(device["key"], message),
-        "collapse": collapse_id(device["key"], profile),
+        "collapse": collapse_id(device["key"], scope),
     }
     request = urllib.request.Request(
         RELAY_URL, data=json.dumps(body).encode(), method="POST",
