@@ -16,8 +16,9 @@ the Bot Chat) and its id (``prompt``), so a tap opens that session. Once it
 is answered anywhere or ends (``on_session_prompt_settled``), the phones it
 rang get ``{"settled": <prompt id>}`` and remove the row. A prompt's pushes go
 out one after the other, and a settle stops the question's sends and retries
-that have not gone out yet, so a late question never follows its settle and
-brings the row back.
+that have not gone out yet, so the relay never gets a question after its
+settle. FCM still does not keep the order of delivery: the app drops a
+question whose settle it already received.
 """
 
 from __future__ import annotations
@@ -359,7 +360,7 @@ def on_prompt_settled(prompt_id: str = "", **_: Any) -> None:
 
 def _clear(ring: _Ring, message: dict[str, Any]) -> None:
     # After the question's last send: the phones it went to are known, and
-    # nothing of it can arrive after the settle.
+    # the relay gets nothing of it after the settle.
     with ring.sending:
         devices = {i: d for i, d in ring.devices.items() if i in ring.rang}
         if devices:
